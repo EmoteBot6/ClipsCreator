@@ -7,6 +7,7 @@ import pytest
 
 from app import state, tasks, workers
 from app.scripts import synapse_watcher as watcher
+from app.scripts import video_editor
 from app.views import _task_status_payload
 
 
@@ -88,6 +89,38 @@ def active_status(runtime, **updates):
     }
     watcher._save_status(status)
     return status
+
+
+@pytest.mark.parametrize("failure", ["missing_classifier", "missing_data", "empty", "exception"])
+def test_unavailable_face_detector_uses_fallback(monkeypatch, failure):
+    classifier = Mock(return_value=SimpleNamespace(empty=lambda: failure == "empty"))
+    if failure == "exception":
+        classifier.side_effect = RuntimeError("Invalid cascade")
+    fake_cv2 = SimpleNamespace(data=SimpleNamespace(haarcascades="/cascades"), CascadeClassifier=classifier)
+    if failure == "missing_classifier":
+        del fake_cv2.CascadeClassifier
+    if failure == "missing_data":
+        del fake_cv2.data
+    monkeypatch.setattr(video_editor, "cv2", fake_cv2)
+    monkeypatch.setattr(video_editor, "FACE_DETECTOR", None)
+    monkeypatch.setattr(video_editor, "FACE_DETECTOR_UNAVAILABLE", False)
+    for _ in range(2):
+        crop, meta = video_editor._detect_facecam_region("source.mp4", 0, 10)
+        assert crop is None
+        assert meta["status"] == "detector_unavailable"
+    assert classifier.call_count <= 1
+
+
+def test_valid_face_detector_is_cached(monkeypatch):
+    detector = SimpleNamespace(empty=lambda: False)
+    classifier = Mock(return_value=detector)
+    monkeypatch.setattr(video_editor, "cv2", SimpleNamespace(
+        data=SimpleNamespace(haarcascades="/cascades"), CascadeClassifier=classifier))
+    monkeypatch.setattr(video_editor, "FACE_DETECTOR", None)
+    monkeypatch.setattr(video_editor, "FACE_DETECTOR_UNAVAILABLE", False)
+    assert video_editor._get_face_detector() is detector
+    assert video_editor._get_face_detector() is detector
+    classifier.assert_called_once()
 
 
 def test_backend_and_worker_share_celery_and_track_start():
@@ -257,6 +290,31 @@ def test_success_is_recorded_on_active_job_poll(runtime):
     assert "active_task_id" not in status
     assert status["processed_video_ids"] == ["video"]
     assert status["last_task_result"]["clip_count"] == 2
+
+
+def test_clip_failure_cause_survives_watcher_poll(runtime):
+    active_status(runtime)
+    runtime.result.state = "FAILURE"
+    runtime.result.info = RuntimeError(json.dumps({
+        "status": "failed", "message": "One or more clips failed.",
+        "errors": [{"index": 1, "clip": "Streamer", "stage": "split",
+                    "error": "Permission denied: /videos/1"}],
+    }))
+    status = watcher.run_auto_synapse_check(check_feed=False)
+    assert "Permission denied: /videos/1" in status["last_error"]
+    assert "split" in status["last_error"]
+    assert status["last_task_result"]["errors"][0]["error"] == "Permission denied: /videos/1"
+    assert status["last_failed_reason"] == status["last_error"]
+
+
+def test_failure_diagnostics_are_bounded():
+    result = SimpleNamespace(info={"errors": [
+        {"stage": "split", "error": "x" * 5000} for _ in range(20)
+    ]})
+    summary = watcher._task_result_summary(result)
+    assert summary["error_count"] == 20
+    assert len(summary["errors"]) == 3
+    assert len(summary["errors"][0]["error"]) == 2000
 
 
 def test_fresh_check_lock_is_not_cleared_for_idle_status(runtime):

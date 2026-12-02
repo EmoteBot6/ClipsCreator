@@ -144,6 +144,7 @@ FACECAM_PANEL_WIDTH = 1080
 FACECAM_PANEL_HEIGHT = 640
 FACECAM_PANEL_ASPECT = FACECAM_PANEL_WIDTH / float(FACECAM_PANEL_HEIGHT)
 FACE_DETECTOR = None
+FACE_DETECTOR_UNAVAILABLE = False
 
 
 def getStreamerCamData(streamer):
@@ -219,14 +220,21 @@ def _safe_facecam_confidence_threshold():
 
 
 def _get_face_detector():
-    global FACE_DETECTOR
-    if cv2 is None:
+    global FACE_DETECTOR, FACE_DETECTOR_UNAVAILABLE
+    if cv2 is None or FACE_DETECTOR_UNAVAILABLE:
         return None
     if FACE_DETECTOR is not None:
         return FACE_DETECTOR
-    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    detector = cv2.CascadeClassifier(cascade_path)
-    if detector.empty():
+    try:
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        detector = cv2.CascadeClassifier(cascade_path)
+        if detector.empty():
+            raise RuntimeError(f"Could not load face cascade: {cascade_path}")
+    except Exception as exc:
+        # Face detection is optional; use the configured streamer crop when
+        # OpenCV is incomplete or its cascade data cannot be loaded.
+        FACE_DETECTOR_UNAVAILABLE = True
+        logger.warning("Facecam detection unavailable; using streamer crop settings: %s", exc)
         return None
     FACE_DETECTOR = detector
     return FACE_DETECTOR

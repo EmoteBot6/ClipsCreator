@@ -242,7 +242,13 @@ def _task_info_dict(info):
 def _task_info_message(info):
     decoded = _task_info_dict(info)
     if decoded:
-        return str(decoded.get("message") or decoded.get("status") or json.dumps(decoded, ensure_ascii=True))
+        message = str(decoded.get("message") or decoded.get("status") or json.dumps(decoded, ensure_ascii=True))
+        errors = decoded.get("errors")
+        if isinstance(errors, list):
+            for error in errors:
+                if isinstance(error, dict) and error.get("error"):
+                    return f"{message} First clip error ({error.get('stage') or 'unknown stage'}): {str(error['error'])[:2000]}"
+        return message
     return str(info or "").strip()
 
 
@@ -260,6 +266,12 @@ def _task_result_summary(task_result):
         errors = decoded.get("errors")
         if isinstance(errors, list):
             summary["error_count"] = len(errors)
+            # Keep a bounded sample after the Celery result expires, so the
+            # diagnostics endpoint can explain failures on unattended servers.
+            summary["errors"] = [
+                {key: str(error[key])[:2000] for key in ("index", "clip", "stage", "error") if key in error}
+                for error in errors[:3] if isinstance(error, dict)
+            ]
         return summary
     message = _task_info_message(info)
     return {"message": message} if message else {}
